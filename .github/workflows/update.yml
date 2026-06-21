@@ -20,6 +20,8 @@ concurrency:
 jobs:
   build-deploy:
     runs-on: ubuntu-latest
+    env:
+      TZ: Asia/Seoul          # 기준일/생성시각을 한국 시간으로
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
