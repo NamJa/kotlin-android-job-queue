@@ -1,0 +1,44 @@
+name: Update job board
+
+on:
+  schedule:
+    - cron: "0 */4 * * *"   # 4시간마다 (UTC)
+  workflow_dispatch:          # 수동 실행 버튼
+  push:
+    branches: [main]          # 첫 배포 / 코드 변경 시
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# 동시에 한 번만 배포
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Generate site
+        run: |
+          python3 update_jobs.py
+          mkdir -p _site
+          cp index.html _site/index.html
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - id: deploy
+        uses: actions/deploy-pages@v4
