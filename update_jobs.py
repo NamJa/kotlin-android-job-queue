@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-채용 공고 수집기 — 잡코리아 / 사람인 / 원티드
-================================================
-실행할 때마다 세 사이트를 직접 조회해 Kotlin/안드로이드/모바일/AOSP 공고를
-모아 채용공고.html 을 새로 생성한다.
+채용 공고 수집기 — 잡코리아 / 사람인 / 원티드 / 링크드인
+=========================================================
+실행할 때마다 네 사이트를 직접 조회해 Kotlin/안드로이드/모바일/AOSP 공고를
+모아 index.html 을 새로 생성한다.
 
 - 마감된 공고(마감일이 오늘 이전)는 제외
+- 정렬은 "등록일(게시일) 최신순" — 등록일을 못 구한 공고는 맨 뒤
 - D-day 는 "실행 시점의 오늘 날짜" 기준으로 계산
 - 생성된 HTML 에도 JS 를 심어, 파일을 '열 때마다' D-day 가 다시 계산되고
   그 사이 마감일이 지난 공고는 자동으로 '마감' 처리된다.
@@ -26,6 +27,8 @@ from html.parser import HTMLParser
 
 # ─── 설정 ──────────────────────────────────────────────────────────────────
 KEYWORDS = ["안드로이드", "AOSP", "모바일 개발자", "Kotlin"]
+# 링크드인은 영문 검색이 유효 → 별도 키워드
+LINKEDIN_KEYWORDS = ["Android Developer", "AOSP", "Kotlin", "Mobile Developer"]
 # Kotlin 검색은 백엔드(Kotlin+Spring)가 섞이므로, 아래 단어가 제목에 있어야 채택
 RELEVANT = re.compile(r"안드로이드|android|aosp|모바일|mobile|\baos\b|kotlin", re.I)
 # 단, 명백한 백엔드/서버 공고는 제외(안드로이드 단어가 없을 때만 적용)
@@ -88,6 +91,28 @@ def parse_deadline(text):
     return ("unknown", None)
 
 
+# ─── 등록일(게시일) 텍스트 → date ───────────────────────────────────────────
+def parse_posted(text):
+    """'2026-07-15' / '2026.07.15' / '등록일 26/07/21' → date | None (미래 날짜는 버림)"""
+    if not text:
+        return None
+    t = text.strip()
+    m = re.search(r"(20\d\d)[.\-/](\d{1,2})[.\-/](\d{1,2})", t)
+    if not m:
+        # YY/MM/DD (사람인 job_day)
+        m2 = re.search(r"\b(\d{2})[.\-/](\d{1,2})[.\-/](\d{1,2})\b", t)
+        if not m2:
+            return None
+        y, mo, d = 2000 + int(m2.group(1)), int(m2.group(2)), int(m2.group(3))
+    else:
+        y, mo, d = map(int, m.groups())
+    try:
+        p = date(y, mo, d)
+    except ValueError:
+        return None
+    return None if p > TODAY else p
+
+
 # ─── 원티드 (JSON API) ──────────────────────────────────────────────────────
 def fetch_wanted(keyword):
     q = urllib.parse.quote(keyword)
@@ -110,9 +135,21 @@ def fetch_wanted(keyword):
             "title": title, "company": comp, "location": loc.strip(),
             "url": f"https://www.wanted.co.kr/wd/{j.get('id')}",
             # 원티드 API 는 진행 중 공고만 반환(마감 미노출) → 상시 취급
-            "kind": "ongoing", "deadline": None,
+            "kind": "ongoing", "deadline": None, "posted": None,
         })
     return out
+
+
+def wanted_posted(it):
+    """원티드 목록 API 에는 등록일이 없다 → 상세 페이지 JSON-LD datePosted 로 보강."""
+    try:
+        h = get(it["url"])
+    except Exception:
+        return it
+    m = re.search(r'"datePosted"\s*:\s*"(\d{4}-\d{2}-\d{2})"', h)
+    if m:
+        it["posted"] = parse_posted(m.group(1))
+    return it
 
 
 # ─── 사람인 (검색 HTML) ─────────────────────────────────────────────────────
@@ -130,7 +167,7 @@ class SaraminParser(HTMLParser):
         cls = a.get("class", "")
         if tag == "div" and "item_recruit" in cls:
             self.cur = {"id": a.get("value", ""), "title": "", "company": "",
-                        "location": [], "datetext": ""}
+                        "location": [], "datetext": "", "daytext": ""}
             self.depth = 1
             return
         if self.cur is None:
@@ -154,13 +191,16 @@ class SaraminParser(HTMLParser):
             self.capture = "loc"
         if tag == "span" and "date" in cls.split():
             self.capture = "date"
+        # 등록일/수정일: <span class="job_day">등록일 26/07/21</span>
+        if tag == "span" and "job_day" in cls.split():
+            self.capture = "day"
 
     def handle_endtag(self, tag):
         if tag == "h2":
             self._inh2 = False
         if self.cur is None:
             return
-        if tag in ("strong", "span") and self.capture in ("company", "date"):
+        if tag in ("strong", "span") and self.capture in ("company", "date", "day"):
             self.capture = None
         if tag == "div":
             self.depth -= 1
@@ -185,6 +225,8 @@ class SaraminParser(HTMLParser):
                 self.cur["location"].append(s)
         elif self.capture == "date":
             self.cur["datetext"] += s
+        elif self.capture == "day":
+            self.cur["daytext"] += s
 
     @property
     def _parent_cls(self):
@@ -220,6 +262,7 @@ def fetch_saramin(keyword):
             "location": it["location"].strip(),
             "url": f"https://www.saramin.co.kr/zf_user/jobs/relay/view?rec_idx={it['id']}",
             "kind": kind, "deadline": dl,
+            "posted": parse_posted(it.get("daytext", "")),
         })
     return out
 
@@ -268,8 +311,11 @@ def jobkorea_detail(gid):
     m = re.search(r"(서울|경기|인천|부산|대구|대전|광주|울산|세종|강원|충북|충남|전북|전남|경북|경남|제주)\s?\S{0,8}", desc)
     if m:
         loc = m.group(0).strip()
+    # 등록일: 상세 페이지의 JobPosting JSON-LD
+    mp = re.search(r'"datePosted"\s*:\s*"(\d{4}-\d{2}-\d{2})"', h)
+    posted = parse_posted(mp.group(1)) if mp else None
     return {"source": "jobkorea", "id": gid, "title": title, "company": company or "—",
-            "location": loc, "url": url, "kind": kind, "deadline": dl}
+            "location": loc, "url": url, "kind": kind, "deadline": dl, "posted": posted}
 
 
 def fetch_jobkorea(keywords):
@@ -292,14 +338,64 @@ def fetch_jobkorea(keywords):
     return out
 
 
+# ─── 링크드인 (게스트 검색 API → HTML 조각) ────────────────────────────────
+def _li_field(block, pattern):
+    m = re.search(pattern, block, re.S)
+    return html.unescape(m.group(1)).strip() if m else ""
+
+
+def fetch_linkedin(keyword, location="South Korea"):
+    """게스트 seeMoreJobPostings API 는 로그인 없이 카드 HTML 을 반환한다."""
+    out = []
+    q = urllib.parse.quote(keyword)
+    loc = urllib.parse.quote(location)
+    for start in (0, 25):
+        url = ("https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/"
+               f"search?keywords={q}&location={loc}&start={start}")
+        try:
+            h = get(url)
+        except Exception as e:
+            print(f"  [linkedin] {keyword} start={start} 실패: {e}", file=sys.stderr)
+            break
+        blocks = re.split(r"<li>", h)[1:]
+        if not blocks:
+            break
+        for b in blocks:
+            m = re.search(r"jobPosting:(\d+)", b)
+            if not m:
+                continue
+            jid = m.group(1)
+            title = _li_field(b, r'base-search-card__title">\s*(.*?)\s*</h3>')
+            title = re.sub(r"\s+", " ", title).strip()
+            if not title or not RELEVANT.search(title):
+                continue
+            company = _li_field(b, r'hidden-nested-link"[^>]*>\s*(.*?)\s*</a>') \
+                or _li_field(b, r'base-search-card__subtitle">\s*(.*?)\s*</h4>')
+            company = re.sub(r"\s+", " ", company).strip() or "—"
+            location_txt = _li_field(b, r'job-search-card__location">\s*(.*?)\s*</span>')
+            location_txt = re.sub(r"\s+", " ", location_txt).strip()
+            href = _li_field(b, r'base-card__full-link[^>]*href="([^"]+)"')
+            href = href.split("?")[0] or f"https://www.linkedin.com/jobs/view/{jid}"
+            posted = _li_field(b, r'listdate[^>]*datetime="(\d{4}-\d{2}-\d{2})"')
+            out.append({
+                "source": "linkedin", "id": jid,
+                "title": title, "company": company,
+                "location": location_txt, "url": href,
+                # 링크드인 게스트 API 는 진행 중 공고만 노출 → 상시 취급, 게시일 표기
+                "kind": "ongoing", "deadline": None, "posted": parse_posted(posted),
+            })
+    return out
+
+
 # ─── 정렬 & 렌더 ────────────────────────────────────────────────────────────
 def sort_key(it):
-    # 마감 임박 먼저, 상시/미확인은 뒤로
+    # 등록일(게시일) 최신순 → 등록일을 못 구한 공고는 맨 뒤(마감 임박 순)
+    posted = it.get("posted")
+    if posted:
+        return (0, -posted.toordinal(), 0)
     if it["kind"] == "date" and it["deadline"]:
-        return (0, it["deadline"].toordinal())
-    if it["kind"] == "ongoing":
-        return (1, 0)
-    return (2, 0)
+        return (1, 0, it["deadline"].toordinal())
+    return (1, 0, 10 ** 7)
 
 
 def row_html(it):
@@ -307,7 +403,8 @@ def row_html(it):
     comp = html.escape(it["company"])
     loc = html.escape(it["location"] or "")
     src = it["source"]
-    srcname = {"jobkorea": "JOBKOREA", "saramin": "SARAMIN", "wanted": "WANTED"}[src]
+    srcname = {"jobkorea": "JOBKOREA", "saramin": "SARAMIN",
+               "wanted": "WANTED", "linkedin": "LINKEDIN"}[src]
     if it["kind"] == "date" and it["deadline"]:
         iso = it["deadline"].isoformat()
         ddate = it["deadline"].strftime("%m/%d")
@@ -322,12 +419,20 @@ def row_html(it):
         data = ' data-unknown="1"'
         badge = '<span class="dday">?<small>확인필요</small></span>'
         dl_txt = "마감일 확인 필요"
+    # 등록일(정렬 기준) — 해가 바뀐 공고는 연도까지 표기
+    posted = it.get("posted")
+    if posted:
+        fmt = "%y.%m.%d" if posted.year != TODAY.year else "%m.%d"
+        data += f' data-posted="{posted.isoformat()}"'
+        posted_html = f'<span class="posted">등록 {posted.strftime(fmt)}</span>'
+    else:
+        posted_html = '<span class="posted n">등록일 미확인</span>'
     loc_html = f'<span class="loc">{loc}</span>' if loc else ""
     return f"""      <li class="row"{data}>
         {badge}
         <span class="ttl"><a href="{it['url']}" target="_blank" rel="noopener">{title}</a></span>
         <span class="meta"><span class="co">{comp}</span>{loc_html}</span>
-        <span class="right"><span class="src {src[:2]}">{srcname}</span><span class="deadline" data-dltxt>{dl_txt}</span></span>
+        <span class="right"><span class="src {src[:2]}">{srcname}</span><span class="deadline">{posted_html}<span class="sep">·</span><span data-dltxt>{dl_txt}</span></span></span>
       </li>"""
 
 
@@ -388,8 +493,10 @@ PAGE = """<title>채용 큐 · Android/AOSP · {stamp}</title>
   .meta .loc::before{{content:"·";margin-right:8px;color:var(--line);}}
   .right{{grid-column:3;grid-row:1/3;display:flex;flex-direction:column;align-items:flex-end;gap:7px;}}
   .src{{font-family:var(--mono);font-size:10.5px;letter-spacing:.08em;padding:3px 8px;border-radius:5px;font-weight:600;}}
-  .src.jo{{background:#FCEEE6;color:#b4500f;}} .src.sa{{background:#E9F3EC;color:#15803d;}} .src.wa{{background:#EAF1FB;color:#1d4ed8;}}
-  .deadline{{font-family:var(--mono);font-size:11.5px;color:var(--muted);white-space:nowrap;}}
+  .src.jo{{background:#FCEEE6;color:#b4500f;}} .src.sa{{background:#E9F3EC;color:#15803d;}} .src.wa{{background:#EAF1FB;color:#1d4ed8;}} .src.li{{background:#E3EEF9;color:#0a66c2;}}
+  .deadline{{font-family:var(--mono);font-size:11.5px;color:var(--muted);white-space:nowrap;display:flex;gap:6px;align-items:center;}}
+  .posted{{color:var(--text);font-weight:600;}} .posted.n{{color:var(--muted);font-weight:400;}}
+  .deadline .sep{{color:var(--line);}}
   footer{{margin-top:48px;font-family:var(--mono);font-size:12px;color:var(--muted);line-height:1.8;border-top:1px solid var(--line);padding-top:20px;}}
   footer b{{color:var(--text);}}
   @media (max-width:560px){{li.row{{grid-template-columns:54px 1fr;}}.right{{grid-column:1/3;grid-row:auto;flex-direction:row;align-items:center;padding-left:62px;}}.meta{{grid-column:2;}}}}
@@ -400,21 +507,24 @@ PAGE = """<title>채용 큐 · Android/AOSP · {stamp}</title>
   <header>
     <p class="eyebrow"><span class="dot"></span>채용 큐 · <span id="stamp">{stamp}</span> 생성 · 마감 제외</p>
     <h1>진행 중인<br>Android · AOSP 공고 <b id="total">{total}</b>건</h1>
-    <p class="lede">잡코리아·사람인·원티드를 직접 조회해 모은 Kotlin/안드로이드/모바일/AOSP 포지션. 마감 임박 순 정렬이며, 이 페이지를 열 때마다 오늘 날짜 기준으로 D-day가 다시 계산되고 마감된 공고는 흐리게 처리됩니다.</p>
+    <p class="lede">잡코리아·사람인·원티드·링크드인을 직접 조회해 모은 Kotlin/안드로이드/모바일/AOSP 포지션. <b>등록일 최신순</b> 정렬이며, 이 페이지를 열 때마다 오늘 날짜 기준으로 D-day가 다시 계산되고 마감된 공고는 흐리게 처리됩니다.</p>
     <div class="stats">
+      <span class="stat"><span class="sw" style="background:var(--accent)"></span>최근 7일 등록 <b id="s-new">0</b></span>
       <span class="stat"><span class="sw" style="background:var(--urgent)"></span>임박 D-7 이내 <b id="s-urgent">0</b></span>
       <span class="stat"><span class="sw" style="background:var(--ok)"></span>여유·상시 <b id="s-open">0</b></span>
       <span class="stat">잡코리아 {n_jk}</span>
       <span class="stat">사람인 {n_sa}</span>
       <span class="stat">원티드 {n_wt}</span>
+      <span class="stat">링크드인 {n_li}</span>
     </div>
   </header>
 
 {sections}
 
   <footer>
-    <b>생성</b> {stamp} · <b>출처</b> 잡코리아 · 사람인 · 원티드<br>
-    잡코리아는 상세 페이지에서 마감일을 개별 확인, 사람인은 검색 결과의 마감일, 원티드는 진행 중(상시) 공고만 수록.<br>
+    <b>생성</b> {stamp} · <b>출처</b> 잡코리아 · 사람인 · 원티드 · 링크드인<br>
+    <b>정렬</b> 등록일(게시일) 최신순 — 등록일을 확인하지 못한 공고는 각 섹션 맨 뒤에 마감 임박 순으로 배치.<br>
+    등록일 출처는 잡코리아·원티드 상세 페이지의 구조화 데이터, 사람인 검색 결과의 등록일/수정일, 링크드인 카드의 게시일.<br>
     마감일은 기업 사정으로 조기 마감·변경될 수 있음 · 갱신하려면 <b>python3 update_jobs.py</b> 재실행.
   </footer>
 </div>
@@ -423,9 +533,15 @@ PAGE = """<title>채용 큐 · Android/AOSP · {stamp}</title>
 // 페이지를 열 때마다 오늘 기준으로 D-day 재계산
 (function(){{
   var today = new Date(); today.setHours(0,0,0,0);
-  var urgent = 0, open = 0, live = 0;
+  var urgent = 0, open = 0, live = 0, fresh = 0;
   document.querySelectorAll('li.row').forEach(function(li){{
     var badge = li.querySelector('.dday'); if(!badge) return;
+    // 등록일 기준 최근 7일 집계
+    var pIso = li.getAttribute('data-posted');
+    if(pIso){{
+      var pd = new Date(pIso+'T00:00:00');
+      if(Math.round((today - pd)/86400000) <= 7) fresh++;
+    }}
     if(li.hasAttribute('data-ongoing')){{ open++; live++; return; }}
     if(li.hasAttribute('data-unknown')){{ return; }}
     var iso = li.getAttribute('data-deadline'); if(!iso) return;
@@ -447,6 +563,7 @@ PAGE = """<title>채용 큐 · Android/AOSP · {stamp}</title>
     }}
   }});
   var e;
+  if(e=document.getElementById('s-new')) e.textContent = fresh;
   if(e=document.getElementById('s-urgent')) e.textContent = urgent;
   if(e=document.getElementById('s-open')) e.textContent = open;
   if(e=document.getElementById('total')) e.textContent = live;
@@ -470,22 +587,34 @@ def build():
         for it in fetch_wanted(kw):
             if it["id"] not in seen:
                 seen.add(it["id"]); wt.append(it)
+    if wt:  # 목록 API 에 등록일이 없어 상세 페이지로 보강
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            wt = list(ex.map(wanted_posted, wt))
     print(f"  원티드 {len(wt)}건")
+    li, seen = [], set()
+    for kw in LINKEDIN_KEYWORDS:
+        for it in fetch_linkedin(kw):
+            if it["id"] not in seen:
+                seen.add(it["id"]); li.append(it)
+    print(f"  링크드인 {len(li)}건")
 
-    for lst in (jk, sa, wt):
+    for lst in (jk, sa, wt, li):
         lst.sort(key=sort_key)
 
     sections = "\n\n".join([
-        section_html("01", "잡코리아", "jobkorea · 상세 마감일 확인", jk),
-        section_html("02", "사람인", "saramin · 검색 마감일", sa),
-        section_html("03", "원티드", "wanted · 진행 중(상시)", wt),
+        section_html("01", "잡코리아", "jobkorea · 등록일 최신순", jk),
+        section_html("02", "사람인", "saramin · 등록일 최신순", sa),
+        section_html("03", "원티드", "wanted · 등록일 최신순", wt),
+        section_html("04", "링크드인", "linkedin · 게시일 최신순", li),
     ])
+    total = len(jk) + len(sa) + len(wt) + len(li)
     stamp = datetime.now().strftime("%Y.%m.%d %H:%M")
-    page = PAGE.format(stamp=stamp, total=len(jk) + len(sa) + len(wt),
-                       n_jk=len(jk), n_sa=len(sa), n_wt=len(wt), sections=sections)
+    page = PAGE.format(stamp=stamp, total=total,
+                       n_jk=len(jk), n_sa=len(sa), n_wt=len(wt), n_li=len(li),
+                       sections=sections)
     with open(OUTFILE, "w", encoding="utf-8") as f:
         f.write(page)
-    print(f"\n→ {OUTFILE} 생성 완료 (총 {len(jk)+len(sa)+len(wt)}건)")
+    print(f"\n→ {OUTFILE} 생성 완료 (총 {total}건)")
 
 
 if __name__ == "__main__":
